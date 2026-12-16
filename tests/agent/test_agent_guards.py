@@ -30,7 +30,7 @@ def test_style_lint_matches_its_answer_keys(key_path):
     import apolaki.agent.style_lint as sl
     key = json.loads(key_path.read_text(encoding="utf-8"))
     proc = subprocess.run([sys.executable, sl.__file__, "--json", str(FIXTURES / key["fixture"])],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, encoding="utf-8")
     assert proc.returncode == key["expected_exit"], proc.stderr
     got = json.loads(proc.stdout)
     lines = lambda hits: sorted(h["line"] for h in hits)                     # noqa: E731
@@ -158,6 +158,39 @@ def test_a_deployment_guide_file_is_used_as_is(tmp_path):
     f = tmp_path / "guide.md"
     f.write_text("## 4. Content patterns\nA.\n## 5. Our voice\nB.\n## 6. Hub\nC.\n## 7. Claims\nD.\n")
     assert style_pass.load_guide_4_7(str(f)) == f.read_text()
+
+
+# ---- the style pass reads the linter's output as UTF-8, whatever the locale ----------------------------------------
+# style_lint prints UTF-8 (PR #1, Kat, @AlleyTill); run_linter must decode it as UTF-8 too. On Windows the parent's
+# default is the code page (cp1252), where a right double quote's last byte (0x9D) is undefined. This test stands a
+# non-UTF-8 locale up on POSIX (C locale, no coercion, no UTF-8 mode: ASCII) to hold both ends at once.
+_CHILD = """
+import json, locale, sys
+from apolaki.agent import style_pass
+enc = locale.getpreferredencoding(False)
+if enc.replace("-", "").lower() in ("utf8",):
+    print("SKIP:" + enc); sys.exit(0)
+lint = style_pass.run_linter(sys.argv[1], False)
+print(json.dumps(lint, ensure_ascii=True))
+"""
+
+
+def test_the_style_pass_reads_the_linter_as_utf8_under_any_locale(tmp_path):
+    import apolaki.agent.style_lint as sl
+    draft = tmp_path / "draft.md"
+    draft.write_text("We said \u201chello\u201d to them, and they answered.\n", encoding="utf-8")
+    root = str(Path(__file__).resolve().parents[2])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "LC_"))}
+    env.update(LC_ALL="C", LANG="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", PYTHONPATH=root)
+    proc = subprocess.run([sys.executable, "-c", _CHILD, str(draft)], capture_output=True, env=env, cwd=root)
+    out = proc.stdout.decode("ascii").strip()
+    if out.startswith("SKIP:"):
+        pytest.skip("this platform's C locale is UTF-8 (%s), so it can't stand a non-UTF-8 parent up" % out[5:])
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    want = subprocess.run([sys.executable, sl.__file__, "--json", str(draft)],
+                          capture_output=True, text=True, encoding="utf-8")
+    assert json.loads(out) == json.loads(want.stdout)
+    assert "\u201d" in json.dumps(json.loads(out), ensure_ascii=False)     # the quote came through, not just ASCII
 
 
 # ---- the fact checker ----------------------------------------------------------------------------------------------

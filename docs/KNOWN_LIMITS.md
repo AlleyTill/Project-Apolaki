@@ -297,6 +297,11 @@ Also:
   round A2 so is any file whose own name, or a folder it is in, names the person.
   You deal with each by hand; copies outside Apolaki's folder are beyond it. A draft in a binary format (.docx,
   .pdf) is listed only if its bytes show the name.
+- On Windows, the refusal over a folder the dry run can't read has no test. The tests that make a folder unreadable
+  do it with `chmod`, which Windows doesn't honour, so since the Windows pass (Kat, @AlleyTill, PR #1) they skip there,
+  and so do the two that make symlinks when the account can't create them. Windows can still deny a folder through its
+  access lists (ACLs), and nothing exercises that path: on Windows, read a skipped test as untested, not as passed.
+  A test that denies a folder through an ACL would close it. On Linux and macOS all of these tests run.
 - A name shorter than three letters can't be erased by.
 - A short alias lists many near-matches to rule on: "Ana" in a store of 1,500 memories gave 70 words like "analyst"
   and "anaemic", each needing `--not-them`.
