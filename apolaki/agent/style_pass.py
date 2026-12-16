@@ -88,7 +88,9 @@ def run_linter(target: str, curly_ok_in_html: bool) -> Dict[str, Any]:
     cmd = [sys.executable, LINTER, "--json", target]
     if curly_ok_in_html:
         cmd.append("--curly-ok-in-html")
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    # style_lint prints UTF-8 whatever the console (PR #1); read it as UTF-8 too, or a Windows parent decodes it as
+    # cp1252 and raises on a right double quote (its last byte, 0x9D, is undefined there).
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if proc.returncode not in (0, 1):
         raise RuntimeError("style_lint.py failed (exit %d):\n%s" % (proc.returncode, proc.stderr.strip()))
     try:
