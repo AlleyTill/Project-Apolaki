@@ -327,3 +327,35 @@ def test_the_demo_as_started_sends_the_anthropic_model(monkeypatch):
 def test_an_agent_can_be_given_its_own_memory():
     mem = EmptyMemory()
     assert A.ApolakiAgent(memory=mem).memory is mem
+
+
+def test_a_model_that_rejects_thinking_disabled_gets_one_retry_without_it(monkeypatch):
+    sent = []
+
+    class Resp(FakeResponse):
+        def __init__(self, body, status):
+            super().__init__(body)
+            self.status_code = status
+
+    def fake_post(url, headers, json, timeout):
+        sent.append(dict(json))
+        if "thinking" in json:
+            return Resp({"type": "error", "error": {"type": "invalid_request_error",
+                         "message": '"thinking.type.disabled" is not supported for this model.'}}, 400)
+        return Resp({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {}}, 200)
+    monkeypatch.setenv("APOLAKI_BACKEND", "anthropic")
+    monkeypatch.setenv("APOLAKI_MODEL", "claude-opus-5-5")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(A.requests, "post", fake_post)
+    assert A.chat([{"role": "user", "content": "Hi"}]) == "ok"
+    assert len(sent) == 2 and "thinking" in sent[0] and "thinking" not in sent[1]
+    monkeypatch.setattr(A.requests, "post", lambda *a, **k: Resp({"type": "error", "error": {"message": "overloaded"}}, 400))
+    assert A.chat([{"role": "user", "content": "Hi"}]).startswith("[LLM Error: overloaded")    # other 400s: no retry
+
+
+def test_the_queue_records_the_model_actually_used(monkeypatch):
+    monkeypatch.setenv("APOLAKI_BACKEND", "anthropic")
+    monkeypatch.delenv("APOLAKI_MODEL", raising=False)
+    assert A.active_model() == "claude-haiku-5-5"
+    monkeypatch.setenv("APOLAKI_BACKEND", "ollama")
+    assert A.active_model() == A.MODEL

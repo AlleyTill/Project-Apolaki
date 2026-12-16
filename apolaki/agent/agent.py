@@ -429,10 +429,25 @@ def _anthropic_as_chat_body(data: dict) -> dict:
             "eval_count": usage.get("output_tokens"), "prompt_eval_count": usage.get("input_tokens")}
 
 
+def _anthropic_error_text(resp) -> str:
+    try:
+        data = resp.json()
+    except ValueError:
+        return ""
+    err = data.get("error") if isinstance(data, dict) else None
+    return str(err.get("message", "") if isinstance(err, dict) else err or "")
+
+
+def active_model() -> str:
+    """The model chat() sends to: config's on the Anthropic backend (read per call), MODEL on Ollama."""
+    return config.model() if config.backend() == "anthropic" else MODEL
+
+
 def _chat_anthropic(messages: list[dict], max_tokens: int, think: bool = False) -> str:
     """chat() for APOLAKI_BACKEND=anthropic. The key is read from ANTHROPIC_API_KEY and goes nowhere but the header.
     No temperature is sent: some current models refuse it. The model is read from config on each call, since MODEL is
-    set at import. think=False sends thinking disabled, as on the Ollama path; think=True leaves it to the model."""
+    set at import. think=False sends thinking disabled, as on the Ollama path; a model that rejects that (400) gets the
+    request once more without it. think=True leaves it to the model."""
     global LAST_RESPONSE
     key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not key:
@@ -444,9 +459,11 @@ def _chat_anthropic(messages: list[dict], max_tokens: int, think: bool = False) 
     body = {"model": config.model(), "max_tokens": max_tokens, "system": system, "messages": rest}
     if not think:
         body["thinking"] = {"type": "disabled"}
-    resp = requests.post(ANTHROPIC_URL, headers={"x-api-key": key, "anthropic-version": "2023-06-01",
-                                                 "content-type": "application/json"},
-                         json=body, timeout=120)
+    headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    resp = requests.post(ANTHROPIC_URL, headers=headers, json=body, timeout=120)
+    if "thinking" in body and resp.status_code == 400 and "thinking" in _anthropic_error_text(resp):
+        del body["thinking"]
+        resp = requests.post(ANTHROPIC_URL, headers=headers, json=body, timeout=120)
     try:
         data = resp.json()
     except ValueError:
@@ -936,7 +953,7 @@ class ApolakiAgent:
             "style": style,
             "contract_violations": contract,
             "generation": {k: generation.get(k) for k in ("done_reason", "truncated", "eval_count", "prompt_eval_count")},
-            "model": MODEL,
+            "model": active_model(),
         })
 
         return {
@@ -976,7 +993,7 @@ def _print_style(style: dict | None):
 def main():
     print("=" * 60)
     print(f"APOLAKI: {config.brand()['name']} marketing engine")
-    print(f"Model: {MODEL} | Memory: loaded")
+    print(f"Model: {active_model()} | Memory: loaded")
     print("=" * 60)
     print()
 

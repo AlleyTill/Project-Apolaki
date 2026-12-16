@@ -50,4 +50,5 @@ not the proxy's. Do not set it when nothing sits in front: the header is then wh
 `APOLAKI_BACKEND=anthropic` makes `chat()` call the Anthropic Messages API (default model `claude-haiku-5-5`, or
 `APOLAKI_MODEL`, read on each call). It covers the drafting path only: `style_pass.py` and `fact_checker.py` still call
 Ollama. No temperature is sent, since some current models refuse it. Thinking is sent disabled unless a caller passes
-`think=True`, as on the Ollama path. `apolaki.agent.agent.USAGE` counts every billed call.
+`think=True`, as on the Ollama path; a model that rejects that (Opus 5.5, Sonnet 5.5, Fable) gets the request once more
+without it. `apolaki.agent.agent.USAGE` counts every billed call.
