@@ -79,13 +79,66 @@ def test_the_spending_cap_is_checked_against_the_worst_case_before_the_call():
     assert status == 429 and "spending limit" in body["error"] and calls == []
 
 
-def test_a_failed_draft_is_still_charged_the_worst_case():
+def test_a_failed_draft_is_charged_the_worst_case_of_both_calls():
     def boom(*a):
         raise RuntimeError("secret detail that must not reach the visitor")
     demo, _ = make(runner=boom)
     status, body = demo.draft("a", BRIEF)
     assert status == 502 and "secret" not in json.dumps(body)
-    assert demo.limits.drafts_today == 1 and demo.limits.usd_today >= demo.settings.worst_case(500) / 2
+    assert demo.limits.drafts_today == 1 and demo.limits.usd_today == pytest.approx(demo.settings.worst_case(500))
+
+
+def test_a_finished_draft_is_settled_to_its_measured_cost():
+    demo, _ = make()
+    assert demo.draft("a", BRIEF)[0] == 200
+    assert demo.limits.usd_today == pytest.approx(demo.settings.cost(1000, 200))
+
+
+def test_a_burst_cannot_pass_the_caps_together():
+    s = Settings(per_ip_per_hour=3, max_drafts_per_day=99)
+    limits = Limits(s)
+    start = threading.Barrier(20)
+    results = []
+
+    def one():
+        start.wait()
+        results.append(limits.reserve("a", 500)[1])
+    threads = [threading.Thread(target=one) for _ in range(20)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sum(r is not None for r in results) == 3 and limits.drafts_today == 3
+
+
+def test_a_request_during_a_draft_gets_429_and_reserves_nothing():
+    inside, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(brief, content_type, max_tokens):
+        calls.append(1)
+        inside.set()
+        release.wait(5)
+        return {"draft": "A draft.", "status": "queued", "ethics": {"verdict": "approved"}}
+    demo = S.Demo(Settings(per_ip_per_hour=99), slow, meter=lambda: (0, 0), run_lock=threading.Lock())
+    first = threading.Thread(target=demo.draft, args=("a", BRIEF))
+    first.start()
+    assert inside.wait(5)
+    status, body = demo.draft("b", BRIEF)
+    assert status == 429 and "another draft" in body["error"]
+    assert demo.limits.drafts_today == 1 and "b" not in demo.limits.by_ip
+    release.set()
+    first.join()
+    assert calls == [1]
+
+
+def test_addresses_with_nothing_in_the_last_hour_are_dropped():
+    clock = Clock()
+    limits = Limits(Settings(per_ip_per_hour=99, max_drafts_per_day=10_000, max_usd_per_day=1e9), clock=clock)
+    for i in range(500):
+        limits.reserve(f"10.0.{i // 250}.{i % 250}", 500)
+    assert len(limits.by_ip) == 500
+    clock.t += 3601
+    limits.reserve("1.1.1.1", 500)
+    assert list(limits.by_ip) == ["1.1.1.1"]
 
 
 def test_the_off_switch(monkeypatch, tmp_path):
@@ -98,6 +151,17 @@ def test_the_off_switch(monkeypatch, tmp_path):
     assert demo.draft("a", BRIEF)[0] == 200
     stop.write_text("x")
     assert demo.draft("a", BRIEF)[0] == 503 and len(calls) == 1
+
+
+def test_a_model_outage_and_a_cut_off_draft_get_their_own_message():
+    outage = S.shape({"draft": "[LLM Error: overloaded]", "status": "blocked", "generation": {"truncated": False},
+                      "ethics": {"verdict": "blocked", "reason": "empty or failed generation, not reviewable",
+                                 "stage": "generation"}})
+    assert outage["draft"] == "" and "didn't answer" in outage["note"]
+    assert "declined" not in outage["note"] and "overloaded" not in json.dumps(outage)
+    cut = S.shape({"draft": "Half a", "status": "blocked", "generation": {"truncated": True},
+                   "ethics": {"verdict": "blocked", "reason": "truncated", "stage": "generation"}})
+    assert cut["draft"] == "" and "length limit" in cut["note"] and "declined" not in cut["note"]
 
 
 def test_a_blocked_brief_shows_the_reason_and_no_draft():
@@ -141,6 +205,21 @@ def test_over_http_the_page_the_draft_and_the_size_limit():
         assert post(url, b"x" * 5000)[0] == 413
         assert post(url, b"not json")[0] == 400
         assert urllib.request.urlopen(url + "/health").read() == b"ok"
+    finally:
+        httpd.shutdown()
+
+
+def test_a_silent_connection_is_closed(monkeypatch):
+    import socket
+    import time
+    monkeypatch.setattr(S, "READ_TIMEOUT_S", 0.5)
+    demo, _ = make()
+    httpd, _url = serve(demo)
+    try:
+        with socket.create_connection(httpd.server_address, timeout=5) as sock:
+            started = time.monotonic()
+            assert sock.recv(1) == b""
+            assert time.monotonic() - started < 4
     finally:
         httpd.shutdown()
 
@@ -212,6 +291,37 @@ def test_anthropic_errors_truncation_and_a_missing_key(monkeypatch):
     assert A.chat([{"role": "user", "content": "Hi"}]) == "Cut off" and A.LAST_RESPONSE["truncated"] is True
     monkeypatch.delenv("ANTHROPIC_API_KEY")
     assert "needs ANTHROPIC_API_KEY" in A.chat([{"role": "user", "content": "Hi"}])
+
+
+def test_the_model_is_read_on_each_call_and_thinking_is_disabled(monkeypatch):
+    sent = []
+    monkeypatch.delenv("APOLAKI_MODEL", raising=False)
+    monkeypatch.setenv("APOLAKI_BACKEND", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(A, "MODEL", "qwen3.8:27b-mxfp8")          # as when the module was imported under Ollama
+    monkeypatch.setattr(A.requests, "post", lambda url, headers, json, timeout: (sent.append(json), FakeResponse(
+        {"content": [{"type": "text", "text": "Hi."}], "stop_reason": "end_turn", "usage": {}}))[1])
+    A.chat([{"role": "user", "content": "Hi"}], max_tokens=50)
+    A.chat([{"role": "user", "content": "Hi"}], max_tokens=50, think=True)
+    assert [b["model"] for b in sent] == ["claude-haiku-5-5", "claude-haiku-5-5"]
+    assert sent[0]["thinking"] == {"type": "disabled"} and "thinking" not in sent[1]
+
+
+def test_the_demo_as_started_sends_the_anthropic_model(monkeypatch):
+    sent = []
+    monkeypatch.delenv("APOLAKI_MODEL", raising=False)
+    monkeypatch.delenv("APOLAKI_BACKEND", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(A, "MODEL", "qwen3.8:27b-mxfp8")
+    text = "Join us Saturday at the library for a free seed swap, 10am to 1pm."
+    monkeypatch.setattr(A.requests, "post", lambda url, headers, json, timeout: (sent.append(json), FakeResponse(
+        {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+         "usage": {"input_tokens": 900, "output_tokens": 40}}))[1])
+    demo = S.Demo(Settings(), run_lock=threading.Lock())
+    status, body = demo.draft("a", BRIEF)
+    assert status == 200 and body["draft"] == text
+    assert sent and all(b["model"] == "claude-haiku-5-5" and b["thinking"] == {"type": "disabled"} for b in sent)
+    assert demo.limits.usd_today == pytest.approx(demo.settings.cost(900 * len(sent), 40 * len(sent)))
 
 
 def test_an_agent_can_be_given_its_own_memory():

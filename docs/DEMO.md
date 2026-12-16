@@ -5,11 +5,12 @@ ethics check, style lint, ethics check on the draft). It uses a made-up organiza
 (`brand.example.json`). It exists so people can see what Apolaki does without installing a local model.
 
 ```bash
-pip install -e .
+pip install -e . requests numpy
 ANTHROPIC_API_KEY=... python -m apolaki.demo        # http://127.0.0.1:8080
 ```
 
-It needs only `requests` (already a dependency) and the key. It does not need Ollama, spaCy, or the embedding model.
+It needs `requests`, `numpy` (imported through the memory store) and the key; neither package is a base dependency. It
+does not need Ollama, spaCy, or the embedding model.
 
 ## What it does not do
 
@@ -26,12 +27,15 @@ It needs only `requests` (already a dependency) and the key. It does not need Ol
 |---|---|---|
 | `APOLAKI_DEMO_PER_IP_PER_HOUR` | 5 | drafts per visitor per hour |
 | `APOLAKI_DEMO_MAX_DRAFTS_PER_DAY` | 150 | drafts for the whole demo, per UTC day |
-| `APOLAKI_DEMO_MAX_USD_PER_DAY` | 3.00 | estimated spend per UTC day, checked against the worst case of the next draft |
+| `APOLAKI_DEMO_MAX_USD_PER_DAY` | 3.00 | estimated spend per UTC day |
 | `APOLAKI_DEMO_USD_PER_MTOK_IN` / `_OUT` | 3 / 15 | the price estimate. **Assumed, and deliberately high. Set the real ones.** |
 | `APOLAKI_DEMO_OFF=1`, or a file at `$APOLAKI_DEMO_STOP_FILE` | off | switch the demo off without restarting |
 
-Briefs are 10 to 600 characters; a draft is at most 500 tokens (social), 700 (email) or 1,000 (blog post). Requests run
-one at a time. A draft that fails is still charged at its worst case, since it may have been billed.
+Briefs are 10 to 600 characters; a draft is at most 500 tokens (social), 700 (email) or 1,000 (blog post). Drafts run
+one at a time; a request during a draft gets a 429 and reserves nothing. A draft counts against the visitor's hour and
+the day when it starts. The worst case assumes 6,000 input tokens for each of the two calls (the draft and its lint
+revision). A failed draft keeps its full reservation. A connection silent for 15 seconds is closed. A model outage or a
+cut-off draft gets its own message, without the error text.
 
 **The estimate is a guard, not the bill.** The real hard stop is the spending limit set in the Anthropic console. Set one.
 The in-memory counters reset if the process restarts, so a restart loop can reset the daily cap; the console limit
@@ -44,5 +48,6 @@ not the proxy's. Do not set it when nothing sits in front: the header is then wh
 ## The Anthropic backend
 
 `APOLAKI_BACKEND=anthropic` makes `chat()` call the Anthropic Messages API (default model `claude-haiku-5-5`, or
-`APOLAKI_MODEL`). It covers the drafting path only: `style_pass.py` and `fact_checker.py` still call Ollama. No
-temperature is sent, since some current models refuse it. `apolaki.agent.agent.USAGE` counts every billed call.
+`APOLAKI_MODEL`, read on each call). It covers the drafting path only: `style_pass.py` and `fact_checker.py` still call
+Ollama. No temperature is sent, since some current models refuse it. Thinking is sent disabled unless a caller passes
+`think=True`, as on the Ollama path. `apolaki.agent.agent.USAGE` counts every billed call.

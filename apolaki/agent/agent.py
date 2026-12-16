@@ -429,9 +429,10 @@ def _anthropic_as_chat_body(data: dict) -> dict:
             "eval_count": usage.get("output_tokens"), "prompt_eval_count": usage.get("input_tokens")}
 
 
-def _chat_anthropic(messages: list[dict], max_tokens: int) -> str:
+def _chat_anthropic(messages: list[dict], max_tokens: int, think: bool = False) -> str:
     """chat() for APOLAKI_BACKEND=anthropic. The key is read from ANTHROPIC_API_KEY and goes nowhere but the header.
-    No temperature is sent: some current models refuse it. think is ignored (the model decides)."""
+    No temperature is sent: some current models refuse it. The model is read from config on each call, since MODEL is
+    set at import. think=False sends thinking disabled, as on the Ollama path; think=True leaves it to the model."""
     global LAST_RESPONSE
     key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not key:
@@ -440,10 +441,12 @@ def _chat_anthropic(messages: list[dict], max_tokens: int) -> str:
     wire = [_wire(m) for m in messages]
     system = "\n\n".join(m["content"] for m in wire if m.get("role") == "system")
     rest = [m for m in wire if m.get("role") != "system"]
+    body = {"model": config.model(), "max_tokens": max_tokens, "system": system, "messages": rest}
+    if not think:
+        body["thinking"] = {"type": "disabled"}
     resp = requests.post(ANTHROPIC_URL, headers={"x-api-key": key, "anthropic-version": "2023-06-01",
                                                  "content-type": "application/json"},
-                         json={"model": MODEL, "max_tokens": max_tokens, "system": system, "messages": rest},
-                         timeout=120)
+                         json=body, timeout=120)
     try:
         data = resp.json()
     except ValueError:
@@ -469,7 +472,7 @@ def chat(messages: list[dict], temperature: float = 0.7, max_tokens: int = 2048,
     LAST_RESPONSE = {}
     try:
         if config.backend() == "anthropic":
-            return _chat_anthropic(messages, max_tokens)
+            return _chat_anthropic(messages, max_tokens, think)
         resp = requests.post(
             f"{OLLAMA_BASE}/api/chat",
             json={

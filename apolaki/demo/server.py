@@ -26,6 +26,7 @@ from .limits import Limits, Settings
 TYPES = {"social": 500, "email": 700, "blog_post": 1000}      # content type -> the most tokens a draft may use
 BRAND = Path(__file__).resolve().parent.parent.parent / "brand.example.json"
 RUN_LOCK = threading.Lock()                                    # one draft at a time: the home folder is process-wide
+READ_TIMEOUT_S = 15                                            # a connection silent this long is closed
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -102,10 +103,12 @@ def tokens_billed() -> tuple[int, int]:
 
 
 class Demo:
-    def __init__(self, settings: Settings | None = None, runner=run_draft, meter=tokens_billed, clock=None) -> None:
+    def __init__(self, settings: Settings | None = None, runner=run_draft, meter=tokens_billed, clock=None,
+                 run_lock: threading.Lock | None = None) -> None:
         self.settings = settings or Settings.from_env()
         self.limits = Limits(self.settings) if clock is None else Limits(self.settings, clock=clock)
         self.runner, self.meter = runner, meter
+        self.run_lock = run_lock or RUN_LOCK
 
     def is_off(self) -> bool:
         stop = os.environ.get("APOLAKI_DEMO_STOP_FILE")
@@ -122,20 +125,23 @@ class Demo:
         if not s.brief_min <= len(brief) <= s.brief_max:
             return 400, {"error": f"Please write between {s.brief_min} and {s.brief_max} characters."}
         max_tokens = TYPES[content_type]
-        why = self.limits.check(ip, max_tokens)
-        if why:
-            return 429, {"error": why}
-        with RUN_LOCK:
+        if not self.run_lock.acquire(blocking=False):          # a request during a draft reserves nothing
+            return 429, {"error": "The demo is making another draft right now. Please try again in a minute."}
+        try:
+            why, reservation = self.limits.reserve(ip, max_tokens)
+            if why:
+                return 429, {"error": why}
             before = self.meter()
             try:
                 result = self.runner(brief, content_type, max_tokens)
             except Exception:
                 after = self.meter()
-                used_in = max(after[0] - before[0], s.worst_case_input_tokens)   # unknown: charge the worst case
-                self.limits.record(ip, used_in, max(after[1] - before[1], max_tokens))
+                self.limits.settle(reservation, after[0] - before[0], after[1] - before[1], keep_reserved=True)
                 return 502, {"error": "The draft could not be made. Please try again later."}
             after = self.meter()
-        self.limits.record(ip, after[0] - before[0], after[1] - before[1])
+            self.limits.settle(reservation, after[0] - before[0], after[1] - before[1])
+        finally:
+            self.run_lock.release()
         return 200, shape(result)
 
 
@@ -143,6 +149,10 @@ def shape(result: dict) -> dict:
     """What a visitor is shown: the draft, and what the engine's checks said, in a sentence."""
     ethics = result.get("ethics") or {}
     verdict = ethics.get("verdict")
+    if ethics.get("stage") == "generation":                    # the model failed, not the brief; no error text shown
+        if (result.get("generation") or {}).get("truncated"):
+            return {"draft": "", "note": "The draft ran past its length limit, so it isn't shown. Please try a shorter brief."}
+        return {"draft": "", "note": "The model didn't answer just now. Please try again later."}
     if result.get("status") == "blocked" or verdict == "blocked":
         return {"draft": "", "note": "Apolaki declined this brief: " + str(ethics.get("reason") or "it failed an ethics check")[:300]}
     note = ("Drafted by an AI model. Not sent or published. Check every detail: a draft can add things your brief did not "
@@ -155,6 +165,7 @@ def shape(result: dict) -> dict:
 def make_handler(demo: Demo, trust_proxy: bool):
     class Handler(BaseHTTPRequestHandler):
         server_version = "ApolakiDemo"
+        timeout = READ_TIMEOUT_S
 
         def log_message(self, fmt, *args):      # no access log: nothing about a visitor or a brief is written down
             pass

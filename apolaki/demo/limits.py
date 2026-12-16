@@ -1,8 +1,9 @@
 """The demo's guards: who may ask, how much it may spend. Pure and clock-injectable, so tests need no network.
 
-Every limit is checked BEFORE a model call, against the worst case that call could cost, so a day cannot overshoot its
-cap by more than the estimate's error. The prices are assumptions (set them to the real ones); they default high on
-purpose. The real hard stop is the spending limit set in the Anthropic console, not this file."""
+Every limit is checked before a model call. A draft that passes reserves its estimated worst case (an hourly slot, one
+of the day's drafts, the cost of both calls) under the same lock as the checks; settle() replaces the reserved cost with
+the measured one. The prices are assumptions and default high; set the real ones. The hard stop is the spending limit
+set in the Anthropic console, not this file."""
 from __future__ import annotations
 
 import os
@@ -46,6 +47,13 @@ class Settings:
         return self.calls_per_draft * self.cost(self.worst_case_input_tokens, max_tokens)
 
 
+@dataclass(frozen=True)
+class Reservation:
+    """What reserve() set aside for one draft: the UTC day it was counted on and the worst-case cost it holds."""
+    day: str
+    usd: float
+
+
 @dataclass
 class Limits:
     settings: Settings
@@ -63,27 +71,36 @@ class Limits:
         if self.day != self._today():
             self.day, self.drafts_today, self.usd_today = self._today(), 0, 0.0
 
-    def check(self, ip: str, max_tokens: int) -> str | None:
-        """None if a draft may start, else the reason it may not (shown to the visitor)."""
+    def reserve(self, ip: str, max_tokens: int):
+        """(None, reservation) if a draft may start, counted at once at its worst case; else (the reason, None)."""
         with self.lock:
             self._roll()
             now = self.clock()
-            recent = [t for t in self.by_ip.get(ip, []) if now - t < 3600]
-            self.by_ip[ip] = recent
+            self.by_ip = {a: kept for a, times in self.by_ip.items() if (kept := [t for t in times if now - t < 3600])}
+            recent = self.by_ip.setdefault(ip, [])
             if len(recent) >= self.settings.per_ip_per_hour:
-                return f"That's {self.settings.per_ip_per_hour} drafts this hour from your address. Please try again later."
+                return (f"That's {self.settings.per_ip_per_hour} drafts this hour from your address. "
+                        "Please try again later.", None)
             if self.drafts_today >= self.settings.max_drafts_per_day:
-                return "The demo has reached its limit for today. It resets at midnight UTC."
-            if self.usd_today + self.settings.worst_case(max_tokens) > self.settings.max_usd_per_day:
-                return "The demo has reached its spending limit for today. It resets at midnight UTC."
-            return None
+                return "The demo has reached its limit for today. It resets at midnight UTC.", None
+            worst = self.settings.worst_case(max_tokens)
+            if self.usd_today + worst > self.settings.max_usd_per_day:
+                return "The demo has reached its spending limit for today. It resets at midnight UTC.", None
+            self.drafts_today += 1
+            self.usd_today += worst
+            recent.append(now)
+            return None, Reservation(self.day, worst)
 
-    def record(self, ip: str, input_tokens: int, output_tokens: int) -> float:
-        """Count a draft that was attempted (a failed one counts too: it may still have been billed)."""
+    def settle(self, reservation, input_tokens: int, output_tokens: int, keep_reserved: bool = False) -> float:
+        """Replace a reservation's worst case with the measured cost; returns the charge. keep_reserved (a failed
+        draft, possibly billed for both calls) charges at least the reserved worst case."""
         with self.lock:
             self._roll()
             usd = self.settings.cost(input_tokens, output_tokens)
-            self.drafts_today += 1
-            self.usd_today += usd
-            self.by_ip.setdefault(ip, []).append(self.clock())
+            if keep_reserved:
+                usd = max(usd, reservation.usd)
+            if self.day == reservation.day:
+                self.usd_today += usd - reservation.usd
+            else:
+                self.usd_today += usd
             return usd
