@@ -203,7 +203,7 @@ def _queue_paths(item_id: str) -> list[Path]:
     out = []
     for p in sorted(config.folder("approval-queue").glob(f"{glob.escape(item_id)}_*.json")):
         try:
-            if json.loads(p.read_text(encoding="utf-8")).get("id") == item_id:
+            if json.loads(config.read_kept_text(p)).get("id") == item_id:
                 out.append(p)
         except (OSError, ValueError, AttributeError):
             continue
@@ -263,7 +263,7 @@ def list_queue() -> list[dict]:
     """List all items in approval queue."""
     items = []
     for f in sorted(config.folder("approval-queue").glob("*.json")):
-        items.append(json.loads(f.read_text(encoding="utf-8")))
+        items.append(json.loads(config.read_kept_text(f)))
     return items
 
 
@@ -285,7 +285,7 @@ def _single_item(item_id: str) -> tuple[Path, dict]:
     matches = _queue_paths(item_id)
     if len(matches) != 1:
         raise ValueError(f"no single queue item with id {item_id!r} ({len(matches)} found)")
-    return matches[0], json.loads(matches[0].read_text(encoding="utf-8"))
+    return matches[0], json.loads(config.read_kept_text(matches[0]))
 
 
 def review_item(item_id: str, decision: str, note: str = "", reviewer: str = "", override: str = "") -> dict:

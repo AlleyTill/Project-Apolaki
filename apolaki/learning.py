@@ -75,7 +75,7 @@ def _read_switch() -> tuple[dict | None, str | None]:
     """(the switch's contents or None when there is no file, the problem with it or None)."""
     path = switch_path()
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = config.read_kept_text(path)
     except FileNotFoundError:
         return None, None
     except OSError as e:
@@ -116,7 +116,7 @@ def why_not(draft: bool = True) -> str | None:
 
 def _todays_changes(day: str) -> int:
     try:
-        lines = log_path().read_text(encoding="utf-8").splitlines()
+        lines = config.read_kept_text(log_path()).splitlines()
     except FileNotFoundError:
         return 0
     n = 0

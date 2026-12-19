@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import shutil
 import sys
 import uuid
 from dataclasses import asdict
@@ -94,10 +95,14 @@ class ApolakiEngine:
         return config.home() / BELIEFS_FILE
 
     def _load_beliefs(self) -> None:
+        path = self._beliefs_path()
+        self._unreadable_beliefs = False
         try:
-            rows = json.loads(self._beliefs_path().read_text(encoding="utf-8"))
+            rows = json.loads(config.read_kept_text(path))
         except (OSError, ValueError):
             rows = []
+            # a file that exists but can't be read is kept: the first save copies it aside instead of losing it
+            self._unreadable_beliefs = path.exists()
         for r in rows:
             self.bdi.add_belief(k.BDIBelief(
                 id=r["id"], content=r["content"], confidence=r["confidence"], status=k.BeliefStatus(r["status"]),
@@ -116,6 +121,11 @@ class ApolakiEngine:
         rows = [self._row(b) for b in self.bdi.list_beliefs()]
         path = self._beliefs_path()
         path.parent.mkdir(parents=True, exist_ok=True)
+        if getattr(self, "_unreadable_beliefs", False) and path.exists():
+            kept = path.with_name(path.name + ".unreadable")
+            if not kept.exists():
+                shutil.copy2(path, kept)
+            self._unreadable_beliefs = False
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
@@ -135,7 +145,7 @@ class ApolakiEngine:
         new = []
         for f in sorted(config.folder("approval-queue").glob("*.json")):
             try:
-                item = json.loads(f.read_text(encoding="utf-8"))
+                item = json.loads(config.read_kept_text(f))
             except (OSError, ValueError):
                 continue
             status = item.get("status")
