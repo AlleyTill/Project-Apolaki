@@ -3,7 +3,6 @@ import json
 import threading
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 
 import pytest
 
@@ -47,7 +46,8 @@ def test_a_good_brief_gets_a_draft_and_is_metered():
 
 @pytest.mark.parametrize("body", [None, [], {}, {"brief": 5, "type": "social"}, {"brief": "x" * 20, "type": "../x"},
                                   {"brief": "x" * 20}, {"brief": "short", "type": "social"},
-                                  {"brief": "x" * 601, "type": "social"}])
+                                  {"brief": "x" * 601, "type": "social"}, {"brief": "x" * 20, "type": []},
+                                  {"brief": "x" * 20, "type": {"social": 1}}])
 def test_bad_requests_are_refused_before_any_model_call(body):
     demo, calls = make()
     assert demo.draft("1.1.1.1", body)[0] == 400 and calls == []
@@ -86,6 +86,17 @@ def test_a_failed_draft_is_charged_the_worst_case_of_both_calls():
     status, body = demo.draft("a", BRIEF)
     assert status == 502 and "secret" not in json.dumps(body)
     assert demo.limits.drafts_today == 1 and demo.limits.usd_today == pytest.approx(demo.settings.worst_case(500))
+
+
+def test_a_draft_whose_model_call_failed_keeps_its_full_reservation():
+    # chat() returns "[LLM Error: ...]" for a timeout or a 5xx instead of raising, so the runner returns normally
+    def timed_out(*a):
+        return {"draft": "[LLM Error: Read timed out]", "status": "blocked", "generation": {"truncated": False},
+                "ethics": {"verdict": "blocked", "reason": "empty or failed generation", "stage": "generation"}}
+    demo, _ = make(runner=timed_out)
+    status, body = demo.draft("a", BRIEF)
+    assert status == 200 and body["draft"] == ""
+    assert demo.limits.usd_today == pytest.approx(demo.settings.worst_case(500))
 
 
 def test_a_finished_draft_is_settled_to_its_measured_cost():
@@ -178,7 +189,7 @@ def test_the_empty_memory_reads_nothing_and_refuses_to_keep_anything():
 
 
 def serve(demo, trust_proxy=False):
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(demo, trust_proxy))
+    httpd = S.DemoServer(("127.0.0.1", 0), S.make_handler(demo, trust_proxy))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
 
@@ -205,8 +216,36 @@ def test_over_http_the_page_the_draft_and_the_size_limit():
         assert post(url, b"x" * 5000)[0] == 413
         assert post(url, b"not json")[0] == 400
         assert urllib.request.urlopen(url + "/health").read() == b"ok"
+        for shared in ("/?utm_source=newsletter", "/?fbclid=IwAR0x", "/index.html?ref=mail"):
+            with urllib.request.urlopen(url + shared) as r:      # a shared link's tracking tag still gets the page
+                assert r.status == 200 and "An AI wrote what you see here" in r.read().decode()
+        assert urllib.request.urlopen(url + "/health?probe=1").read() == b"ok"
     finally:
         httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_handler_error_writes_nothing_about_the_visitor(capsys):
+    httpd = S.DemoServer(("127.0.0.1", 0), S.make_handler(make()[0], False))
+    try:
+        try:
+            raise ConnectionResetError("visitor closed the tab")
+        except ConnectionResetError:
+            httpd.handle_error(None, ("203.0.113.7", 50122))
+        out = capsys.readouterr()
+        assert out.err == "" and out.out == ""
+    finally:
+        httpd.server_close()
+
+
+def test_a_deeply_nested_body_is_a_bad_request():
+    demo, calls = make()
+    httpd, url = serve(demo)
+    try:
+        assert post(url, b"[" * 4000)[0] == 400 and calls == []
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_a_silent_connection_is_closed(monkeypatch):

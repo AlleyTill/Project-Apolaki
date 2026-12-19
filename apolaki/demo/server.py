@@ -18,6 +18,7 @@ import os
 import shutil
 import tempfile
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -118,7 +119,8 @@ class Demo:
         """(HTTP status, JSON body). Validates, checks every limit before any model call, runs one draft, meters it."""
         if self.is_off():
             return 503, {"error": "The demo is switched off for now."}
-        if not isinstance(body, dict) or not isinstance(body.get("brief"), str) or body.get("type") not in TYPES:
+        if not isinstance(body, dict) or not isinstance(body.get("brief"), str) \
+                or not isinstance(body.get("type"), str) or body["type"] not in TYPES:
             return 400, {"error": "Send a brief and one of: " + ", ".join(TYPES) + "."}
         brief, content_type = " ".join(body["brief"].split()), body["type"]
         s = self.settings
@@ -139,7 +141,10 @@ class Demo:
                 self.limits.settle(reservation, after[0] - before[0], after[1] - before[1], keep_reserved=True)
                 return 502, {"error": "The draft could not be made. Please try again later."}
             after = self.meter()
-            self.limits.settle(reservation, after[0] - before[0], after[1] - before[1])
+            # chat() turns a failed call (timeout, 5xx) into an error result instead of raising, and a call that
+            # timed out on our side may still be billed: a draft whose generation failed keeps its full reservation
+            failed = (result.get("ethics") or {}).get("stage") == "generation"
+            self.limits.settle(reservation, after[0] - before[0], after[1] - before[1], keep_reserved=failed)
         finally:
             self.run_lock.release()
         return 200, shape(result)
@@ -189,15 +194,16 @@ def make_handler(demo: Demo, trust_proxy: bool):
             return self.client_address[0]
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
+            path = urllib.parse.urlsplit(self.path).path     # a shared link may carry ?utm_source=... or ?fbclid=...
+            if path in ("/", "/index.html"):
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
-            elif self.path == "/health":
+            elif path == "/health":
                 self._send(200, b"ok", "text/plain")
             else:
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
-            if self.path != "/draft":
+            if urllib.parse.urlsplit(self.path).path != "/draft":
                 return self._send(404, b"not found", "text/plain")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -207,12 +213,21 @@ def make_handler(demo: Demo, trust_proxy: bool):
                 return self._send(413, b'{"error": "That request is too large."}', "application/json")
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 body = None
             status, payload = demo.draft(self._ip(), body)
             self._send(status, json.dumps(payload).encode("utf-8"), "application/json")
 
     return Handler
+
+
+class DemoServer(ThreadingHTTPServer):
+    """A visitor who leaves mid-draft, or any other error in a handler, writes nothing: socketserver's default
+    handle_error prints the visitor's address and a traceback to stderr, which hosts keep as a log."""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        pass
 
 
 def main() -> int:
@@ -221,7 +236,7 @@ def main() -> int:
         return 2
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8080"))
     demo = Demo()
-    server = ThreadingHTTPServer((host, port), make_handler(demo, os.environ.get("APOLAKI_DEMO_TRUST_PROXY") == "1"))
+    server = DemoServer((host, port), make_handler(demo, os.environ.get("APOLAKI_DEMO_TRUST_PROXY") == "1"))
     s = demo.settings
     print(f"Apolaki demo on http://{host}:{port}  (daily cap {s.max_drafts_per_day} drafts / ${s.max_usd_per_day:.2f} estimated, "
           f"{s.per_ip_per_hour} per visitor per hour)")
