@@ -26,11 +26,11 @@ def calls_without_encoding(root: Path) -> list[str]:
                 continue
             fn = node.func
             if isinstance(fn, ast.Attribute) and fn.attr in ("read_text", "write_text"):
-                found.append(f"{path.relative_to(root.parent)}:{node.lineno} {fn.attr}")
+                found.append(f"{path.relative_to(root.parent).as_posix()}:{node.lineno} {fn.attr}")
             elif (isinstance(fn, ast.Name) and fn.id == "open") or (isinstance(fn, ast.Attribute) and fn.attr == "open"):
                 mode = _mode(node, 1 if isinstance(fn, ast.Name) else 0)
                 if not (isinstance(mode, str) and "b" in mode):
-                    found.append(f"{path.relative_to(root.parent)}:{node.lineno} open")
+                    found.append(f"{path.relative_to(root.parent).as_posix()}:{node.lineno} open")
     return found
 
 

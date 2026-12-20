@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import shutil
 import sys
 import uuid
@@ -41,6 +42,7 @@ from . import kintsugi_core as k
 from . import learning, stop
 from .agent import config
 
+log = logging.getLogger("apolaki.engine")
 BELIEFS_FILE = "engine_beliefs.json"
 FEEDBACK_LIMIT = 5                 # most recent first: older feedback goes stale (a design reason, not a measurement;
                                    # revisit once there are enough decisions to measure). The rest stay on record.
@@ -123,8 +125,13 @@ class ApolakiEngine:
         path.parent.mkdir(parents=True, exist_ok=True)
         if getattr(self, "_unreadable_beliefs", False) and path.exists():
             kept = path.with_name(path.name + ".unreadable")
-            if not kept.exists():
-                shutil.copy2(path, kept)
+            n = 1
+            while kept.exists():                       # an earlier unreadable copy is kept too, never written over
+                n += 1
+                kept = path.with_name(f"{path.name}.unreadable.{n}")
+            shutil.copy2(path, kept)
+            log.warning("Apolaki couldn't read %s, so it started with no beliefs; the old file is kept as %s",
+                        path.name, kept.name)
             self._unreadable_beliefs = False
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")

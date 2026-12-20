@@ -83,3 +83,23 @@ def test_an_unreadable_beliefs_file_is_kept_before_the_first_save(home, monkeypa
     e._save_beliefs()
     assert (home / (BELIEFS_FILE + ".unreadable")).read_bytes() == raw
     assert json.loads((home / BELIEFS_FILE).read_text(encoding="utf-8")) == []
+
+
+def test_a_second_unreadable_file_is_kept_beside_the_first_and_named_in_a_warning(home, monkeypatch, caplog):
+    from apolaki.engine import BELIEFS_FILE, ApolakiEngine
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "UTF-8")
+    home.mkdir(parents=True)
+    first, second = b"\x93not json one", b"\x93not json two"
+    (home / (BELIEFS_FILE + ".unreadable")).write_bytes(first)
+    (home / BELIEFS_FILE).write_bytes(second)
+
+    class Agent:
+        def draft_content(self, *a, **kw):
+            return {"draft": "", "status": "queued_for_review", "queue_id": "q"}
+
+    e = ApolakiEngine(Agent())
+    with caplog.at_level("WARNING", logger="apolaki.engine"):
+        e._save_beliefs()
+    assert (home / (BELIEFS_FILE + ".unreadable")).read_bytes() == first
+    assert (home / (BELIEFS_FILE + ".unreadable.2")).read_bytes() == second
+    assert any(BELIEFS_FILE + ".unreadable.2" in r.getMessage() for r in caplog.records)
