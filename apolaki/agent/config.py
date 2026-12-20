@@ -5,7 +5,8 @@
     OLLAMA_BASE             the model server (default http://localhost:11434)
     APOLAKI_MODEL           the chat model (default qwen3.8:27b-mxfp8; claude-haiku-5-5 with the Anthropic backend)
     APOLAKI_BACKEND         "ollama" (default) or "anthropic": where chat() sends a request. "anthropic" reads the key
-                            from ANTHROPIC_API_KEY (never from a file) and covers the drafting path only
+                            from ANTHROPIC_API_KEY (never from a file) and covers every chat() call (drafting,
+                            style_pass, respond); fact_checker posts to Ollama itself
     APOLAKI_DISCORD_CHANNEL the admin channel the Discord hook posts approval items to (no default: off when unset)
 
 Nothing is created at import. A folder is made the first time something is written into it.

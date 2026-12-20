@@ -143,7 +143,10 @@ class Demo:
             after = self.meter()
             # chat() turns a failed call (timeout, 5xx) into an error result instead of raising, and a call that
             # timed out on our side may still be billed: a draft whose generation failed keeps its full reservation
-            failed = (result.get("ethics") or {}).get("stage") == "generation"
+            # likewise a lint revision that failed after the first call: the draft stands, but the second call
+            # may still be billed
+            failed = ((result.get("ethics") or {}).get("stage") == "generation"
+                      or bool((result.get("style") or {}).get("revision_failed")))
             self.limits.settle(reservation, after[0] - before[0], after[1] - before[1], keep_reserved=failed)
         finally:
             self.run_lock.release()
@@ -205,6 +208,10 @@ def make_handler(demo: Demo, trust_proxy: bool):
         def do_POST(self):
             if urllib.parse.urlsplit(self.path).path != "/draft":
                 return self._send(404, b"not found", "text/plain")
+            # Only application/json: a form or text/plain post from another site needs no CORS preflight, so it
+            # could spend this demo's drafts from its own visitors' browsers. This type needs one, never answered.
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                return self._send(415, b'{"error": "Send the brief as JSON."}', "application/json")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -230,9 +237,29 @@ class DemoServer(ThreadingHTTPServer):
         pass
 
 
+DEFAULT_MODEL = "claude-haiku-5-5"      # the model the default price estimate is sized for (deliberately high)
+
+
+def price_problem(env=os.environ) -> str | None:
+    """The cost estimate is sized for Haiku 5.5. Another model needs its own prices, or the dollar cap would let
+    through more than it says, so the demo refuses to start without both."""
+    model = env.get("APOLAKI_MODEL", "").strip()
+    if not model or model == DEFAULT_MODEL:
+        return None
+    missing = [v for v in ("APOLAKI_DEMO_USD_PER_MTOK_IN", "APOLAKI_DEMO_USD_PER_MTOK_OUT") if not env.get(v, "").strip()]
+    if missing:
+        return (f"APOLAKI_MODEL is {model}, but the demo's cost estimate is sized for {DEFAULT_MODEL}. Set "
+                + " and ".join(missing) + " to that model's prices (US dollars per million tokens).")
+    return None
+
+
 def main() -> int:
     if not os.environ.get("ANTHROPIC_API_KEY"):
         print("ANTHROPIC_API_KEY is not set; the demo needs it in the environment.")
+        return 2
+    problem = price_problem()
+    if problem:
+        print(problem)
         return 2
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8080"))
     demo = Demo()

@@ -37,6 +37,9 @@ the day when it starts. The worst case assumes 6,000 input tokens for each of th
 revision). A failed draft keeps its full reservation. A connection silent for 15 seconds is closed. A model outage or a
 cut-off draft gets its own message, without the error text.
 
+**The demo is sized for Haiku 5.5.** With `APOLAKI_MODEL` set to any other model, it refuses to start until both
+`APOLAKI_DEMO_USD_PER_MTOK_IN` and `_OUT` are set to that model's prices, since the default estimate would run low.
+
 **The estimate is a guard, not the bill.** The real hard stop is the spending limit set in the Anthropic console. Set one.
 The in-memory counters reset if the process restarts, so a restart loop can reset the daily cap; the console limit
 is what holds then.
@@ -48,7 +51,8 @@ not the proxy's. Do not set it when nothing sits in front: the header is then wh
 ## The Anthropic backend
 
 `APOLAKI_BACKEND=anthropic` makes `chat()` call the Anthropic Messages API (default model `claude-haiku-5-5`, or
-`APOLAKI_MODEL`, read on each call). It covers the drafting path only: `style_pass.py` and `fact_checker.py` still call
-Ollama. No temperature is sent, since some current models refuse it. Thinking is sent disabled unless a caller passes
+`APOLAKI_MODEL`, read on each call). It covers every call that goes through `chat()`: drafting and its lint revision,
+`style_pass.py`, and the agent's `respond()`. Only `fact_checker.py` posts to Ollama itself, so set the backend for a
+whole shell knowing that all of those calls are billed. No temperature is sent, since some current models refuse it. Thinking is sent disabled unless a caller passes
 `think=True`, as on the Ollama path; a model that rejects that (Opus 5.5, Sonnet 5.5, Fable) gets the request once more
 without it. `apolaki.agent.agent.USAGE` counts every billed call.

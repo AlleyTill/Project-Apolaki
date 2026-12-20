@@ -99,6 +99,36 @@ def test_a_draft_whose_model_call_failed_keeps_its_full_reservation():
     assert demo.limits.usd_today == pytest.approx(demo.settings.worst_case(500))
 
 
+def test_a_draft_whose_lint_revision_failed_keeps_its_full_reservation():
+    # the first call succeeded and the draft stands, but the revision call failed and may still be billed
+    def revision_failed(*a):
+        return {"draft": "A draft.", "status": "queued_for_review", "ethics": {"verdict": "approved", "stage": "draft"},
+                "style": {"revision_failed": "[LLM Error: Read timed out]"}}
+    demo, _ = make(runner=revision_failed)
+    status, body = demo.draft("a", BRIEF)
+    assert status == 200 and body["draft"] == "A draft."
+    assert demo.limits.usd_today == pytest.approx(demo.settings.worst_case(500))
+
+
+def test_the_demo_refuses_a_model_it_has_no_price_for():
+    assert S.price_problem({}) is None
+    assert S.price_problem({"APOLAKI_MODEL": "claude-haiku-5-5"}) is None
+    problem = S.price_problem({"APOLAKI_MODEL": "claude-opus-5-5"})
+    assert "APOLAKI_DEMO_USD_PER_MTOK_IN" in problem and "APOLAKI_DEMO_USD_PER_MTOK_OUT" in problem
+    assert "APOLAKI_DEMO_USD_PER_MTOK_IN" not in S.price_problem(
+        {"APOLAKI_MODEL": "claude-opus-5-5", "APOLAKI_DEMO_USD_PER_MTOK_IN": "4"})
+    assert S.price_problem({"APOLAKI_MODEL": "claude-opus-5-5", "APOLAKI_DEMO_USD_PER_MTOK_IN": "4",
+                            "APOLAKI_DEMO_USD_PER_MTOK_OUT": "20"}) is None
+
+
+def test_main_will_not_start_on_an_unpriced_model(monkeypatch, capsys):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("APOLAKI_MODEL", "claude-fable-5-2")
+    monkeypatch.delenv("APOLAKI_DEMO_USD_PER_MTOK_IN", raising=False)
+    monkeypatch.delenv("APOLAKI_DEMO_USD_PER_MTOK_OUT", raising=False)
+    assert S.main() == 2 and "sized for claude-haiku-5-5" in capsys.readouterr().out
+
+
 def test_a_finished_draft_is_settled_to_its_measured_cost():
     demo, _ = make()
     assert demo.draft("a", BRIEF)[0] == 200
@@ -235,6 +265,21 @@ def test_a_handler_error_writes_nothing_about_the_visitor(capsys):
         out = capsys.readouterr()
         assert out.err == "" and out.out == ""
     finally:
+        httpd.server_close()
+
+
+def test_only_a_json_post_is_drafted():
+    # a form or text/plain post needs no CORS preflight, so another site could send one from its visitors' browsers
+    demo, calls = make()
+    httpd, url = serve(demo)
+    try:
+        body = json.dumps(BRIEF).encode()
+        for ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", ""):
+            assert post(url, body, {"content-type": ctype})[0] == 415
+        assert calls == [] and demo.limits.drafts_today == 0
+        assert post(url, body, {"content-type": "application/json; charset=utf-8"})[0] == 200
+    finally:
+        httpd.shutdown()
         httpd.server_close()
 
 
